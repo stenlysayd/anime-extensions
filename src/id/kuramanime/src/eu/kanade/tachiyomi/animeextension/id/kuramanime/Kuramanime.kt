@@ -2,12 +2,12 @@ package eu.kanade.tachiyomi.animeextension.id.kuramanime
 
 import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
+import aniyomi.lib.doodextractor.DoodExtractor
 import aniyomi.lib.filemoonextractor.FilemoonExtractor
-import aniyomi.lib.streamtapeextractor.StreamTapeExtractor
-import aniyomi.lib.streamwishextractor.StreamWishExtractor
-import aniyomi.lib.vidguardextractor.VidGuardExtractor
+import aniyomi.lib.megaextractor.MegaExtractor
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
@@ -16,10 +16,12 @@ import eu.kanade.tachiyomi.network.awaitSuccess
 import keiyoushi.utils.ParsedAnimeHttpLegacySource
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.getPreferencesLazy
-import keiyoushi.utils.parallelCatchingFlatMapBlocking
 import keiyoushi.utils.useAsJsoup
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
+import kotlinx.coroutines.CancellationException
+import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -30,7 +32,7 @@ class Kuramanime :
     ConfigurableAnimeSource {
     override val name = "Kuramanime"
 
-    override val baseUrl = "https://v8.kuramanime.tel"
+    override val baseUrl = "https://v20.kuramanime.ing"
 
     override val lang = "id"
 
@@ -49,7 +51,7 @@ class Kuramanime :
         title = element.selectFirst("div > h5")!!.text()
     }
 
-    override fun popularAnimeNextPageSelector() = "div.product__pagination > a:last-child:not([aria-disabled='true'])"
+    override fun popularAnimeNextPageSelector() = "a[rel='next']"
 
     // =============================== Latest ===============================
     override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/anime?order_by=updated&page=$page")
@@ -71,7 +73,7 @@ class Kuramanime :
 
     // =========================== Anime Details ============================
     override fun animeDetailsParse(document: Document) = SAnime.create().apply {
-        thumbnail_url = document.selectFirst("div.anime__details__pic")?.attr("data-setbg")
+        thumbnail_url = document.selectFirst("div.anime__details__pic[data-setbg], div.anime__details__pic__mobile[data-setbg]")?.attr("data-setbg")
 
         val details = document.selectFirst("div.anime__details__text")!!
 
@@ -148,150 +150,176 @@ class Kuramanime :
     }
 
     // ============================ Video Links =============================
-    override fun videoListSelector() = "video#player > source"
 
-    // Shall we add "archive", "archive-v2"? archive.org usually returns a beautiful 403 xD
-    private val supportedHosters = listOf("kuramadrive", "kuramadrive-v2", "filelions", "filemoon", "mega", "streamwish", "streamtape", "vidguard")
+    /**
+     * v20 only renders the hoster list in the episode HTML. The actual player is returned
+     * by a signed POST to the episode URL, which needs:
+     *  - the `page` value from the `#checkEp` route,
+     *  - the short-lived page token from [AUTH_PATH],
+     *  - the build-specific body signature in [AUTH_SIGNATURE].
+     * When playback starts showing "Terjadi kesalahan saat mengambil video", the signature
+     * is the first value to refresh from `leviathan.js`.
+     */
+    private val serverKeys = linkedMapOf(
+        "kuramadrive" to "Kuramadrive S1",
+        "mega" to "Mega",
+        "doodstream" to "Doodstream",
+        "filemoon" to "Filemoon",
+    )
 
-    private val streamtapeExtractor by lazy { StreamTapeExtractor(client) }
-    private val streamWishExtractor by lazy { StreamWishExtractor(client, headers) }
-    private val filemoonExtractor by lazy { FilemoonExtractor(client) }
-    private val vidguardExtractor by lazy { VidGuardExtractor(client) }
+    override suspend fun getHosterList(episode: SEpisode): List<Hoster> {
+        val fromPage = try {
+            val document = client.newCall(GET(baseUrl + episode.url, headers)).awaitSuccess().useAsJsoup()
+            document.select("select#changeServer > option")
+                .mapNotNull { option ->
+                    val key = option.attr("value")
+                    val label = serverKeys[key] ?: return@mapNotNull null
+                    Hoster(hosterName = label, internalData = "${episode.url}|$key")
+                }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
 
-    override fun videoListParse(response: Response): List<Video> {
-        val doc = response.useAsJsoup()
+        val list = fromPage.ifEmpty {
+            serverKeys.map { (key, label) -> Hoster(hosterName = label, internalData = "${episode.url}|$key") }
+        }
 
-        val scriptData = doc.selectFirst("[data-kps]")?.attr("data-kps")
-            ?.let(::getScriptData)
-            ?: return emptyList()
+        return list.sortedByDescending { it.internalData.endsWith("|kuramadrive") }
+    }
 
-        val csrfToken = doc.selectFirst("meta[name=csrf-token]")
-            ?.attr("csrf-token")
-            ?: return emptyList()
+    override suspend fun getVideoList(episode: SEpisode): List<Video> = getVideoList(
+        Hoster(
+            hosterName = serverKeys.getValue("kuramadrive"),
+            internalData = "${episode.url}|kuramadrive",
+        ),
+    ).sortVideos()
 
-        val servers = doc.select("select#changeServer > option")
-            .map { it.attr("value") to it.text().substringBefore(" (") }
-            .filter { supportedHosters.contains(it.first) }
+    override suspend fun getVideoList(hoster: Hoster): List<Video> {
+        val parts = hoster.internalData.split('|', limit = 2)
+        if (parts.size != 2) return emptyList()
+        val (episodePath, serverKey) = parts
+        val episodeUrl = baseUrl + episodePath
 
-        val episodeUrl = response.request.url
-
-        val headers = headersBuilder()
-            .set("Referer", episodeUrl.toString())
-            .set("X-Requested-With", "XMLHttpRequest")
-            .build()
-
-        return servers.parallelCatchingFlatMapBlocking { (server, serverName) ->
-            val newHeaders = headers.newBuilder()
-                .set("X-CSRF-TOKEN", csrfToken)
-                .set("X-Fuck-ID", scriptData.tokenId)
-                .set("X-Request-ID", getRandomString())
-                .set("X-Request-Index", "0")
-                .build()
-
-            val hash = client.newCall(GET("$baseUrl/" + scriptData.authPath, newHeaders))
-                .awaitSuccess()
+        return try {
+            val document = client.newCall(GET(episodeUrl, headers)).awaitSuccess().useAsJsoup()
+            val csrfToken = document.selectFirst("meta[name=csrf-token]")?.attr("content")
+            val checkUrl = document.selectFirst("#checkEp")?.attr("value") ?: return emptyList()
+            val page = client.newCall(GET(checkUrl, headers)).awaitSuccess()
                 .bodyString()
                 .trim('"')
+                .toIntOrNull() ?: 1
+            val pageToken = client.newCall(GET("$baseUrl/$AUTH_PATH", headers)).awaitSuccess()
+                .bodyString()
+                .trim('"')
+            if (pageToken.isBlank()) return emptyList()
 
-            val newUrl = episodeUrl.newBuilder()
-                .addQueryParameter(scriptData.tokenParam, hash)
-                .addQueryParameter(scriptData.serverParam, server)
+            val playerHeaders = headers.newBuilder()
+                .set("Referer", episodeUrl)
+                .set("X-Requested-With", "XMLHttpRequest")
+                .apply { csrfToken?.takeIf(String::isNotBlank)?.let { set("X-CSRF-TOKEN", it) } }
                 .build()
 
-            val playerDoc = client.newCall(GET(newUrl.toString(), headers))
-                .awaitSuccess()
-                .useAsJsoup()
+            val playerUrl = episodeUrl.toHttpUrl().newBuilder()
+                .addQueryParameter(PAGE_TOKEN_KEY, pageToken)
+                .addQueryParameter(STREAM_SERVER_KEY, serverKey)
+                .addQueryParameter("page", page.toString())
+                .build()
 
-            val url = playerDoc.selectFirst("div.video-content iframe")?.attr("src")
-            when (server) {
-                "filelions" if url != null -> streamWishExtractor.videosFromUrl(url)
-                "filemoon" if url != null -> filemoonExtractor.videosFromUrl(url)
+            val request = Request.Builder()
+                .url(playerUrl)
+                .headers(playerHeaders)
+                .post(FormBody.Builder().add("authorization", AUTH_SIGNATURE).build())
+                .build()
 
-                // mega.nz source
-                // server == "mega" && url != null -> streamtapeExtractor.videosFromUrl(url)
-                "streamwish" if url != null -> streamWishExtractor.videosFromUrl(url)
-                "streamtape" if url != null -> streamtapeExtractor.videosFromUrl(url)
-                "vidguard" if url != null -> vidguardExtractor.videosFromUrl(url)
-                else -> {
-                    playerDoc.select("video#player > source").map {
-                        val src = it.attr("src")
-                        Video(src, "${it.attr("size")}p - $serverName", src)
-                    }
-                }
+            val playerDocument = client.newCall(request).awaitSuccess().useAsJsoup()
+
+            val videos = when (serverKey) {
+                "kuramadrive" -> parseKDrive(playerDocument, hoster.hosterName)
+                "mega" -> extractMega(playerDocument)
+                "filemoon" -> extractFilemoon(playerDocument, hoster.hosterName)
+                "doodstream" -> extractDood(playerDocument)
+                else -> emptyList()
             }
+            videos.sortVideos()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 
-    private fun getScriptData(scriptName: String): ScriptDataDto? {
-        val assetsUrl = "$baseUrl/assets/js/$scriptName.js"
+    private fun parseKDrive(document: Document, hosterName: String): List<Video> {
+        val player = document.selectFirst("video#player") ?: return emptyList()
 
-        return runCatching {
-            val response = client.newCall(GET(assetsUrl, headers)).execute()
-                .bodyString()
-
-            // Extract the data from the window.process assignment
-            val processEnvRegex = Regex("""window\.process\s*=\s*\{[\s\S]*?env:\s*\{([\s\S]*?)\}[\s\S]*?\}""")
-            val envMatch = processEnvRegex.find(response) ?: return@runCatching null
-
-            val envContent = envMatch.groupValues[1]
-
-            // Parse each environment variable
-            val envVars = mutableMapOf<String, String>()
-            val varRegex = Regex("""(\w+):\s*['"]([^'"]+)['"]""")
-
-            varRegex.findAll(envContent).forEach { match ->
-                val key = match.groupValues[1]
-                val value = match.groupValues[2]
-                envVars[key] = value
-            }
-
-            ScriptDataDto(
-                authPathPrefix = envVars["MIX_PREFIX_AUTH_ROUTE_PARAM"] ?: "",
-                authPathSuffix = envVars["MIX_AUTH_ROUTE_PARAM"] ?: "",
-                authKey = envVars["MIX_AUTH_KEY"] ?: "",
-                authToken = envVars["MIX_AUTH_TOKEN"] ?: "",
-                tokenParam = envVars["MIX_PAGE_TOKEN_KEY"] ?: "",
-                serverParam = envVars["MIX_STREAM_SERVER_KEY"] ?: "",
+        val hlsUrl = player.attr("data-hls-src").trim()
+        if (hlsUrl.isNotEmpty()) {
+            return listOf(
+                Video(
+                    videoUrl = hlsUrl,
+                    videoTitle = "$hosterName - HLS",
+                    headers = headers,
+                ),
             )
-        }.onFailure {
-            it.printStackTrace()
-        }.getOrNull()
+        }
+
+        return player.select("source[src]").mapNotNull { source ->
+            val url = source.absUrl("src").ifBlank { source.attr("src") }
+            if (url.isBlank()) return@mapNotNull null
+            val quality = source.attr("size").trim().ifBlank { "Auto" }
+            Video(
+                videoUrl = url,
+                videoTitle = "$hosterName - ${quality}p",
+                headers = headers,
+            )
+        }
     }
 
-    @Serializable
-    internal data class ScriptDataDto(
-        @SerialName("MIX_PREFIX_AUTH_ROUTE_PARAM")
-        private val authPathPrefix: String,
-
-        @SerialName("MIX_AUTH_ROUTE_PARAM")
-        private val authPathSuffix: String,
-
-        @SerialName("MIX_AUTH_KEY") private val authKey: String,
-        @SerialName("MIX_AUTH_TOKEN") private val authToken: String,
-
-        @SerialName("MIX_PAGE_TOKEN_KEY") val tokenParam: String,
-        @SerialName("MIX_STREAM_SERVER_KEY") val serverParam: String,
-    ) {
-        val authPath = authPathPrefix + authPathSuffix
-        val tokenId = "$authKey:$authToken"
+    private suspend fun extractMega(document: Document): List<Video> {
+        val embedUrl = playerIframe(document) ?: return emptyList()
+        return MegaExtractor(client, headers).videosFromUrl(normalizeMegaUrl(embedUrl))
     }
 
-    private fun getRandomString(length: Int = 8): String {
-        val allowedChars = ('a'..'z') + ('0'..'9')
-        return (1..length)
-            .map { allowedChars.random() }
-            .joinToString("")
+    private fun extractFilemoon(document: Document, hosterName: String): List<Video> {
+        val embedUrl = playerIframe(document) ?: return emptyList()
+        return FilemoonExtractor(client).videosFromUrl(
+            url = embedUrl,
+            prefix = "$hosterName - ",
+            headers = headers,
+        )
+    }
+
+    private fun extractDood(document: Document): List<Video> {
+        val embedUrl = playerIframe(document) ?: return emptyList()
+        return DoodExtractor(client).videosFromUrl(embedUrl)
+    }
+
+    private fun playerIframe(document: Document): String? = document.selectFirst("#animeVideoPlayer iframe[src], div.video-content iframe[src], iframe[src]")
+        ?.let { it.absUrl("src").ifBlank { it.attr("src") } }
+        ?.takeIf(String::isNotBlank)
+
+    private fun normalizeMegaUrl(url: String): String {
+        val parsed = url.toHttpUrlOrNull() ?: return url
+        val lastSegment = parsed.pathSegments.lastOrNull().orEmpty()
+        if (!lastSegment.contains('!')) return url
+        val (fileId, key) = lastSegment.split('!', limit = 2)
+        return "https://mega.nz/file/$fileId#$key"
     }
 
     override fun List<Video>.sortVideos(): List<Video> {
         val quality = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)!!
 
         return sortedWith(
-            compareBy { it.videoTitle.contains(quality) },
-        ).reversed()
+            compareByDescending<Video> { it.videoTitle.contains(quality) }
+                .thenByDescending { getResolution(it.videoTitle) },
+        )
     }
 
-    override fun videoFromElement(element: Element) = throw UnsupportedOperationException()
+    private fun getResolution(title: String): Int {
+        val match = REGEX_QUALITY.find(title) ?: return 0
+        return match.groupValues[1].toIntOrNull() ?: 0
+    }
 
     // ============================== Settings ==============================
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
@@ -313,10 +341,15 @@ class Kuramanime :
     }
 
     companion object {
+        private const val AUTH_PATH = "assets/Ks6sqSgloPTlHMl.txt"
+        private const val AUTH_SIGNATURE = "kJuHHkaqcBFXiGMHQf6bJw8YAyDcwGD8Ur"
+        private const val PAGE_TOKEN_KEY = "Ub3BzhijicHXZdv"
+        private const val STREAM_SERVER_KEY = "C2XAPerzX1BM7V9"
         private const val PREF_QUALITY_KEY = "preferred_quality"
         private const val PREF_QUALITY_TITLE = "Preferred quality"
         private const val PREF_QUALITY_DEFAULT = "1080p"
         private val PREF_QUALITY_ENTRIES = arrayOf("1080p", "720p", "480p", "360p")
         private val PREF_QUALITY_VALUES = PREF_QUALITY_ENTRIES
+        private val REGEX_QUALITY = Regex("""(\d+)p""")
     }
 }
