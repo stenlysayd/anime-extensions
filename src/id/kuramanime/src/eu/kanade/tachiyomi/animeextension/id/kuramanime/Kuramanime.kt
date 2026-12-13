@@ -32,7 +32,7 @@ class Kuramanime :
     ConfigurableAnimeSource {
     override val name = "Kuramanime"
 
-    override val baseUrl = "https://v20.kuramanime.ing"
+    override val baseUrl = "https://v21.kuramanime.bet"
 
     override val lang = "id"
 
@@ -41,20 +41,30 @@ class Kuramanime :
     private val preferences by getPreferencesLazy()
 
     // ============================== Popular ===============================
-    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/anime?page=$page")
+    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/anime?order_by=most_viewed&page=$page", headers)
 
-    override fun popularAnimeSelector() = "div.filter__gallery > a"
+    override fun popularAnimeSelector() = "div#animeList div.product__item, div#animeList div.filter__gallery > a"
 
     override fun popularAnimeFromElement(element: Element) = SAnime.create().apply {
-        setUrlWithoutDomain(element.attr("href"))
-        thumbnail_url = element.selectFirst("div.set-bg")?.attr("data-setbg")
-        title = element.selectFirst("div > h5")!!.text()
+        val link = if (element.tagName() == "a") {
+            element
+        } else {
+            element.selectFirst("div.product__item__text h5 a, a")!!
+        }
+        setUrlWithoutDomain(link.attr("href").substringBefore("/episode/"))
+        thumbnail_url = element.selectFirst("div.product__item__pic, div.product__sidebar__view__item, [data-setbg]")
+            ?.attr("data-setbg")
+        title = element.selectFirst("div.product__item__text h5 a, h5.sidebar-title-h5, h5")
+            ?.text()
+            ?.trim()
+            ?.ifBlank { null }
+            ?: link.text().trim()
     }
 
-    override fun popularAnimeNextPageSelector() = "a[rel='next']"
+    override fun popularAnimeNextPageSelector() = "div.product__pagination a.page__link:has(i.fa-angle-right)"
 
     // =============================== Latest ===============================
-    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/anime?order_by=updated&page=$page")
+    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/anime?order_by=updated&page=$page", headers)
 
     override fun latestUpdatesSelector() = popularAnimeSelector()
 
@@ -63,13 +73,42 @@ class Kuramanime :
     override fun latestUpdatesNextPageSelector() = popularAnimeNextPageSelector()
 
     // =============================== Search ===============================
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList) = GET("$baseUrl/anime?search=$query&page=$page")
+    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request {
+        val params = KuramanimeFilters.getSearchParameters(filters)
+        val url = baseUrl.toHttpUrl().newBuilder().apply {
+            when {
+                query.isNotBlank() -> {
+                    addPathSegment("anime")
+                    addQueryParameter("search", query)
+                }
+                params.quick.isNotEmpty() -> {
+                    addPathSegment("quick")
+                    addPathSegment(params.quick)
+                }
+                params.propertyValue.isNotEmpty() -> {
+                    addPathSegment("properties")
+                    addPathSegment(params.propertyType)
+                    addPathSegment(params.propertyValue)
+                    addQueryParameter("from_property", "1")
+                }
+                else -> {
+                    addPathSegment("anime")
+                }
+            }
+            addQueryParameter("order_by", params.orderBy)
+            addQueryParameter("page", page.toString())
+        }.build()
+
+        return GET(url, headers)
+    }
 
     override fun searchAnimeSelector() = popularAnimeSelector()
 
     override fun searchAnimeFromElement(element: Element) = popularAnimeFromElement(element)
 
     override fun searchAnimeNextPageSelector() = popularAnimeNextPageSelector()
+
+    override fun getFilterList(): AnimeFilterList = KuramanimeFilters.getFilterList()
 
     // =========================== Anime Details ============================
     override fun animeDetailsParse(document: Document) = SAnime.create().apply {
@@ -152,7 +191,7 @@ class Kuramanime :
     // ============================ Video Links =============================
 
     /**
-     * v20 only renders the hoster list in the episode HTML. The actual player is returned
+     * The site only renders the hoster list in the episode HTML. The actual player is returned
      * by a signed POST to the episode URL, which needs:
      *  - the `page` value from the `#checkEp` route,
      *  - the short-lived page token from [AUTH_PATH],
@@ -200,28 +239,31 @@ class Kuramanime :
         val parts = hoster.internalData.split('|', limit = 2)
         if (parts.size != 2) return emptyList()
         val (episodePath, serverKey) = parts
-        val episodeUrl = baseUrl + episodePath
 
         return try {
-            val document = client.newCall(GET(episodeUrl, headers)).awaitSuccess().useAsJsoup()
+            val response = client.newCall(GET(baseUrl + episodePath, headers)).awaitSuccess()
+            // A domain redirect on the player POST can turn it into a GET without video sources.
+            val episodeUrl = response.request.url
+            val document = response.useAsJsoup()
             val csrfToken = document.selectFirst("meta[name=csrf-token]")?.attr("content")
-            val checkUrl = document.selectFirst("#checkEp")?.attr("value") ?: return emptyList()
-            val page = client.newCall(GET(checkUrl, headers)).awaitSuccess()
+            val checkUrl = document.selectFirst("#checkEp")?.let { episodeUrl.resolve(it.attr("value")) } ?: return emptyList()
+            val page = client.newCall(GET(checkUrl.toString(), headers)).awaitSuccess()
                 .bodyString()
                 .trim('"')
                 .toIntOrNull() ?: 1
-            val pageToken = client.newCall(GET("$baseUrl/$AUTH_PATH", headers)).awaitSuccess()
+            val tokenUrl = episodeUrl.resolve("/$AUTH_PATH") ?: return emptyList()
+            val pageToken = client.newCall(GET(tokenUrl.toString(), headers)).awaitSuccess()
                 .bodyString()
                 .trim('"')
             if (pageToken.isBlank()) return emptyList()
 
             val playerHeaders = headers.newBuilder()
-                .set("Referer", episodeUrl)
+                .set("Referer", episodeUrl.toString())
                 .set("X-Requested-With", "XMLHttpRequest")
                 .apply { csrfToken?.takeIf(String::isNotBlank)?.let { set("X-CSRF-TOKEN", it) } }
                 .build()
 
-            val playerUrl = episodeUrl.toHttpUrl().newBuilder()
+            val playerUrl = episodeUrl.newBuilder()
                 .addQueryParameter(PAGE_TOKEN_KEY, pageToken)
                 .addQueryParameter(STREAM_SERVER_KEY, serverKey)
                 .addQueryParameter("page", page.toString())
