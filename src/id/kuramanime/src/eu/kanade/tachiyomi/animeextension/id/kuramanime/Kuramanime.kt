@@ -12,30 +12,102 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.network.GET
+import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.network.awaitSuccess
 import keiyoushi.utils.ParsedAnimeHttpLegacySource
+import keiyoushi.utils.addEditTextPreference
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.useAsJsoup
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.FormBody
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.Request
 import okhttp3.Response
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import java.io.IOException
 
 class Kuramanime :
     ParsedAnimeHttpLegacySource(),
     ConfigurableAnimeSource {
     override val name = "Kuramanime"
 
-    override val baseUrl = "https://v21.kuramanime.bet"
+    override val baseUrl: String
+        get() = manualHost()?.let { "https://$it" }
+            ?: preferences.getString(ACTIVE_HOST, null)?.takeIf(::knownHost)?.let { "https://$it" }
+            ?: DEFAULT_URL
+
+    private fun manualHost() = preferences.getString(DOMAIN, null)?.let(::parseHost)
+
+    private fun parseHost(value: String): String? {
+        val url = value.trim().removePrefix("https://").let { "https://$it" }.toHttpUrlOrNull() ?: return null
+        return url.host.takeIf {
+            url.port == 443 && url.encodedPath == "/" && url.query == null && url.fragment == null &&
+                url.username.isEmpty() && url.password.isEmpty() && it.substringBeforeLast('.').substringAfterLast('.') == "kuramanime" && '.' in it
+        }
+    }
+
+    private fun knownHost(host: String) = MIRRORS.any { host == it || host.endsWith(".$it") }
+
+    // Read preferences per request so a settings change never leaves a stale client or Referer.
+    override val client by lazy { super.client.newBuilder().addInterceptor(::loadPage).build() }
+
+    private fun loadPage(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val url = request.url
+        val manual = manualHost()
+        if (request.method != "GET" || (!knownHost(url.host) && url.host != manual) ||
+            url.pathSegments.first() !in PAGE_PATHS || url.encodedPath.endsWith("/check-episode")
+        ) {
+            return chain.proceed(request)
+        }
+
+        // Only retry read-only HTML navigation. Never replay a player POST on another host.
+        val hosts = if (manual == null) listOf(url.host, *MIRRORS).distinct() else listOf(manual)
+        for (host in hosts) {
+            val target = url.newBuilder().host(host).build()
+            val response = try {
+                chain.proceed(request.newBuilder().url(target).build())
+            } catch (e: IOException) {
+                if (chain.call().isCanceled() || host == hosts.last()) throw e
+                continue
+            }
+            val final = response.request.url
+            val trusted = final.isHttps && final.port == 443 && (knownHost(final.host) || final.host == manual)
+            if (trusted && !response.isSuccessful && (response.code !in RETRY_STATUS || host == hosts.last())) {
+                return response
+            }
+            if (trusted && response.isSuccessful && final.encodedPath.trimEnd('/') == url.encodedPath.trimEnd('/')) {
+                val valid = try {
+                    val page = response.peekBody(128 * 1024L).string()
+                    page.contains("Kuramanime", ignoreCase = true) &&
+                        Jsoup.parse(page).selectFirst("input#appName[value=Kuramanime], meta[property=og:site_name][content=Kuramanime]") != null
+                } catch (e: IOException) {
+                    response.close()
+                    if (chain.call().isCanceled() || host == hosts.last()) throw e
+                    continue
+                }
+                if (valid) {
+                    if (manual == null && final.host != url.host) {
+                        preferences.edit().putString(ACTIVE_HOST, final.host).apply()
+                    }
+                    return response
+                }
+            }
+            response.close()
+        }
+        throw IOException("Domain Kuramanime tidak tersedia. Periksa pengaturan domain.")
+    }
 
     override val lang = "id"
 
@@ -199,8 +271,6 @@ class Kuramanime :
      *  - the `page` value from the `#checkEp` route,
      *  - the short-lived page token from [AUTH_PATH],
      *  - the build-specific body signature in [AUTH_SIGNATURE].
-     * When playback starts showing "Terjadi kesalahan saat mengambil video", the signature
-     * is the first value to refresh from `leviathan.js`.
      */
     private val serverKeys = linkedMapOf(
         "kuramadrive" to "Kuramadrive S1",
@@ -249,19 +319,14 @@ class Kuramanime :
             val episodeUrl = response.request.url
             val document = response.useAsJsoup()
             val csrfToken = document.selectFirst("meta[name=csrf-token]")?.attr("content")
-            val checkUrl = document.selectFirst("#checkEp")?.let { episodeUrl.resolve(it.attr("value")) } ?: return emptyList()
+            val checkUrl = document.selectFirst("#checkEp")?.let { episodeUrl.resolve(it.attr("value")) }
+                ?.takeIf { it.isHttps && it.host == episodeUrl.host && it.port == episodeUrl.port }
+                ?: return emptyList()
             val page = client.newCall(GET(checkUrl.toString(), headers)).awaitSuccess()
                 .bodyString()
                 .trim('"')
                 .toIntOrNull() ?: 1
-            val tokenUrl = episodeUrl.resolve("/$AUTH_PATH") ?: return emptyList()
-            val tokenBody = client.newCall(GET(tokenUrl.toString(), headers)).awaitSuccess().bodyString().trim()
-            // The endpoint now wraps the token in JSON. Older mirrors return a bare value.
-            val pageToken = when {
-                tokenBody.startsWith("{") -> (tokenBody.parseAs<JsonObject>()["token"] as? JsonPrimitive)?.content
-                else -> tokenBody.trim('"')
-            }
-            if (pageToken.isNullOrBlank() || pageToken == "null") return emptyList()
+            val pageToken = fetchPageToken(episodeUrl) ?: return emptyList()
 
             val playerHeaders = headers.newBuilder()
                 .set("Referer", episodeUrl.toString())
@@ -296,6 +361,46 @@ class Kuramanime :
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    private suspend fun fetchPageToken(episode: HttpUrl): String? {
+        for (path in listOf(AUTH_PATH, "$AUTH_PATH.txt")) {
+            val url = episode.resolve("/$path") ?: continue
+            val token = client.newCall(GET(url.toString(), headers)).await().use { response ->
+                if (!response.isSuccessful && response.code !in listOf(404, 410)) return null
+                if (response.isSuccessful) parseToken(response.bodyString()) else null
+            }
+            if (token != null) return token
+        }
+        return null
+    }
+
+    private fun parseToken(body: String): String? {
+        val text = body.trim().removePrefix("\uFEFF").trim()
+        if (text.length !in 1..16384) return null
+        if (text.first() !in "{[\"") return validToken(text)
+        return try {
+            tokenValue(text.parseAs<JsonElement>(), 0)
+        } catch (_: IllegalArgumentException) {
+            null
+        }
+    }
+
+    private fun tokenValue(value: JsonElement, depth: Int): String? {
+        if (depth > 4) return null
+        return when (value) {
+            is JsonPrimitive -> if (value.isString) validToken(value.content.trim()) else null
+            is JsonArray -> value.singleOrNull()?.let { tokenValue(it, depth + 1) }
+            is JsonObject -> TOKEN_KEYS.firstNotNullOfOrNull { key ->
+                value.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }
+                    ?.value?.let { tokenValue(it, depth + 1) }
+            }
+        }
+    }
+
+    private fun validToken(value: String) = value.takeIf {
+        it.length in 1..2048 && it.lowercase() !in INVALID_TOKENS &&
+            it.all { c -> c.isLetterOrDigit() || c in "-_.~+/=%" }
     }
 
     private fun parseKDrive(document: Document, hosterName: String): List<Video> {
@@ -371,6 +476,17 @@ class Kuramanime :
 
     // ============================== Settings ==============================
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
+        screen.addEditTextPreference(
+            key = DOMAIN,
+            default = "",
+            title = "Domain Kuramanime",
+            summary = manualHost() ?: "Otomatis ($baseUrl)",
+            getSummary = { parseHost(it) ?: "Otomatis" },
+            dialogMessage = "Masukkan domain Kuramanime tanpa path, misalnya kuramanime.bet. Kosongkan untuk kembali ke mode otomatis.",
+            validate = { it.isBlank() || parseHost(it) != null },
+            validationMessage = { "Gunakan domain HTTPS Kuramanime tanpa path." },
+            onComplete = { preferences.edit().remove(ACTIVE_HOST).apply() },
+        )
         ListPreference(screen.context).apply {
             key = PREF_QUALITY_KEY
             title = PREF_QUALITY_TITLE
@@ -389,7 +505,15 @@ class Kuramanime :
     }
 
     companion object {
-        private const val AUTH_PATH = "assets/Ks6sqSgloPTlHMl.txt"
+        private const val DEFAULT_URL = "https://v21.kuramanime.bet"
+        private const val DOMAIN = "domain_override"
+        private const val ACTIVE_HOST = "active_host"
+        private val MIRRORS = arrayOf("kuramanime.bet", "kuramanime.blog")
+        private val PAGE_PATHS = setOf("anime", "quick", "properties")
+        private val RETRY_STATUS = setOf(404, 410, 502, 503, 504)
+        private val TOKEN_KEYS = listOf("token", "page_token", "pageToken", "stream_token", "streamToken", "data", "result", "payload", "value")
+        private val INVALID_TOKENS = setOf("null", "true", "false", "error", "undefined")
+        private const val AUTH_PATH = "assets/Ks6sqSgloPTlHMl"
         private const val AUTH_SIGNATURE = "kJuHHkaqcBFXiGMHQf6bJw8YAyDcwGD8Ur"
         private const val PAGE_TOKEN_KEY = "Ub3BzhijicHXZdv"
         private const val STREAM_SERVER_KEY = "C2XAPerzX1BM7V9"
