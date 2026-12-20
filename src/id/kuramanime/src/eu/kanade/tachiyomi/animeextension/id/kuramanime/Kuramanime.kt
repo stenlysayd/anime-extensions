@@ -16,8 +16,11 @@ import eu.kanade.tachiyomi.network.awaitSuccess
 import keiyoushi.utils.ParsedAnimeHttpLegacySource
 import keiyoushi.utils.bodyString
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.parseAs
 import keiyoushi.utils.useAsJsoup
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -252,10 +255,13 @@ class Kuramanime :
                 .trim('"')
                 .toIntOrNull() ?: 1
             val tokenUrl = episodeUrl.resolve("/$AUTH_PATH") ?: return emptyList()
-            val pageToken = client.newCall(GET(tokenUrl.toString(), headers)).awaitSuccess()
-                .bodyString()
-                .trim('"')
-            if (pageToken.isBlank()) return emptyList()
+            val tokenBody = client.newCall(GET(tokenUrl.toString(), headers)).awaitSuccess().bodyString().trim()
+            // The endpoint now wraps the token in JSON. Older mirrors return a bare value.
+            val pageToken = when {
+                tokenBody.startsWith("{") -> (tokenBody.parseAs<JsonObject>()["token"] as? JsonPrimitive)?.content
+                else -> tokenBody.trim('"')
+            }
+            if (pageToken.isNullOrBlank() || pageToken == "null") return emptyList()
 
             val playerHeaders = headers.newBuilder()
                 .set("Referer", episodeUrl.toString())
